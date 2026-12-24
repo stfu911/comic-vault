@@ -14,12 +14,12 @@ ROOTS = [
     {"id": "1-KhC8KECOzbYfO6v8yTaX6xn0RAGbwR6", "universe": "X-Men", "collection": "X-Men Especial", "badge": "X-MEN"},
 ]
 
-def fetch_folder(fid, retries=2):
+def fetch_folder(fid, retries=3):
     url = f"https://drive.google.com/embeddedfolderview?id={fid}#list"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=18) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
             entries = re.findall(
                 r'id="entry-([^"]+)".*?href="([^"]+)".*?flip-entry-title">(.*?)</div>',
@@ -29,15 +29,21 @@ def fetch_folder(fid, retries=2):
             items = []
             for eid, href, name in entries:
                 is_folder = "/folders/" in href
+                m_folder = re.search(r'/folders/([^/?#]+)', href)
+                m_file = re.search(r'/file/d/([^/?#]+)', href)
+                target_id = (
+                    m_folder.group(1) if m_folder
+                    else (m_file.group(1) if m_file else eid)
+                )
                 items.append({
-                    "id": eid,
+                    "id": target_id,
                     "name": html.unescape(name).strip(),
                     "isFolder": is_folder,
                 })
             return items
         except Exception as e:
             if attempt < retries:
-                time.sleep(0.5 * (attempt + 1))
+                time.sleep(0.6 * (attempt + 1))
             else:
                 print(f"WARN: failed {fid}: {e}", flush=True)
                 return []
@@ -46,9 +52,8 @@ def natural_key(s):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
 
 def crawl_all():
-    # Step 1: fetch top-level series in each root
     collections = []
-    all_tasks = [] # (col_idx, series_idx, folder_id, prefix_path)
+    visited_folders = set()
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         root_futs = {pool.submit(fetch_folder, r["id"]): r for r in ROOTS}
@@ -90,13 +95,16 @@ def crawl_all():
                 })
             collections.append(col)
 
-        # BFS up to depth 3 for all subfolders
-        for depth in range(3):
+        # Full BFS up to depth 8 with cycle protection
+        for depth in range(8):
             batch = []
             for ci, col in enumerate(collections):
                 for si, ser in enumerate(col["series"]):
                     for fid, arc in ser["_pending_folders"]:
-                        batch.append((ci, si, fid, arc))
+                        key = (ci, si, fid)
+                        if key not in visited_folders:
+                            visited_folders.add(key)
+                            batch.append((ci, si, fid, arc))
                     ser["_pending_folders"] = []
             if not batch:
                 break
@@ -117,17 +125,17 @@ def crawl_all():
                             "arc": arc
                         })
 
-    # Clean up and sort issues
     total_series = 0
     total_issues = 0
+    empty_series = []
     for col in collections:
         cleaned_series = []
         for ser in col["series"]:
             ser.pop("_pending_folders", None)
             ser["issues"].sort(key=lambda x: (natural_key(x["arc"]), natural_key(x["name"])))
             if not ser["issues"]:
+                empty_series.append(f"{col['name']} / {ser['title']} ({ser['id']})")
                 continue
-            # Pick best cover candidate (prefer non-cbz/cbr so Drive thumbnail works)
             cover_id = ser["issues"][0]["id"]
             for iss in ser["issues"]:
                 low = iss["name"].lower()
@@ -140,6 +148,13 @@ def crawl_all():
             total_series += 1
             total_issues += len(ser["issues"])
         col["series"] = cleaned_series
+        col_issues = sum(s["count"] for s in cleaned_series)
+        print(f"  {col['name']}: {len(cleaned_series)} series, {col_issues} issues", flush=True)
+
+    if empty_series:
+        print(f"EMPTY/INACCESSIBLE SERIES ({len(empty_series)}):", flush=True)
+        for e in empty_series:
+            print(f"  - {e}", flush=True)
 
     out = {
         "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -147,7 +162,7 @@ def crawl_all():
         "totalIssues": total_issues,
         "collections": collections
     }
-    with open("/home/antigravity/comic-vault/catalog.json", "w", encoding="utf-8") as f:
+    with open("/home/antigravity/stfu911/comic-vault/catalog.json", "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     print(f"DONE! {len(collections)} collections, {total_series} series, {total_issues} issues.", flush=True)
 
