@@ -32,6 +32,15 @@
     drawerSeries: null,
     readerSeries: null,
     readerIssueIndex: 0,
+
+    // Archive (CBR/CBZ/ZIP/7z) reader
+    archivePages: [], // [{ name, file, url }]
+    archivePageIndex: 0,
+    archiveLoadToken: 0,
+    archiveAbort: null,
+    archiveActive: false,
+    pdfDoc: null,
+    translateLang: null,
   };
 
   function loadJSON(key, fallback) {
@@ -115,7 +124,24 @@
     readerFullscreenBtn: document.getElementById('reader-fullscreen-btn'),
     readerDownloadBtn: document.getElementById('reader-download-btn'),
     readerLoader: document.getElementById('reader-loader'),
+    readerLoaderText: document.getElementById('reader-loader-text'),
+    readerLoaderProgress: document.getElementById('reader-loader-progress'),
+    readerLoaderProgressFill: document.getElementById('reader-loader-progress-fill'),
     readerIframe: document.getElementById('reader-iframe'),
+    archiveReader: document.getElementById('archive-reader'),
+    archivePageWrap: document.getElementById('archive-page-wrap'),
+    archivePageImg: document.getElementById('archive-page-img'),
+    archivePageCounter: document.getElementById('archive-page-counter'),
+    archivePrevPage: document.getElementById('archive-prev-page'),
+    translateSelect: document.getElementById('reader-translate-select'),
+    translateLayer: document.getElementById('translate-layer'),
+    translateStatus: document.getElementById('translate-status'),
+    archiveNextPage: document.getElementById('archive-next-page'),
+    archiveTapPrev: document.getElementById('archive-tap-prev'),
+    archiveTapNext: document.getElementById('archive-tap-next'),
+    archiveError: document.getElementById('archive-error'),
+    archiveErrorText: document.getElementById('archive-error-text'),
+    archiveErrorDownload: document.getElementById('archive-error-download'),
     readerSidebar: document.getElementById('reader-sidebar'),
     readerSidebarClose: document.getElementById('reader-sidebar-close'),
     readerSidebarList: document.getElementById('reader-sidebar-list'),
@@ -125,7 +151,16 @@
   // HELPERS
   // =========================================================================
   function thumbUrl(fileId, size = 500) {
-    return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${size}`;
+    // lh3 serves the same Drive thumbnail much faster than drive.google.com.
+    return `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w${size}-rw`;
+  }
+
+  // Covers are pre-built and self-hosted (covers/<seriesId>.webp, ~30 KB
+  // each) so cards load instantly from the CDN instead of waiting seconds
+  // on a Drive thumbnail per card. Archive series (CBR/CBZ) have no Drive
+  // thumbnail at all, which is why they used to show the blue fallback.
+  function coverUrl(series) {
+    return `covers/${encodeURIComponent(series.id)}.webp`;
   }
 
   function previewUrl(fileId) {
@@ -133,19 +168,38 @@
   }
 
   function downloadUrl(fileId) {
-    return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`;
+    // drive.usercontent serves the file directly (and allows cross-origin
+    // fetch, which the archive reader needs); drive.google.com/uc 403s.
+    return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+  }
+
+  // Drive's embedded preview cannot open comic archives, so these are
+  // downloaded and extracted in-browser instead (see archive reader below).
+  // Browsers can't fetch Drive archives directly (Google 403s CORS-mode
+  // requests). Set this to the deployed proxy worker (proxy/worker.js),
+  // e.g. 'https://comic-vault-proxy.YOURNAME.workers.dev/?id='.
+  const ARCHIVE_PROXY = 'https://comic-vault-proxy.itsawful911.workers.dev/?id=';
+
+  function archiveDownloadUrl(fileId) {
+    return ARCHIVE_PROXY ? ARCHIVE_PROXY + encodeURIComponent(fileId) : downloadUrl(fileId);
+  }
+
+  function isArchiveIssue(name) {
+    return /\.(cbr|cbz|cbt|zip|rar|7z)$/i.test(name || '');
   }
 
   function getFormat(name) {
     const low = name.toLowerCase();
     if (low.endsWith('.cbz')) return 'CBZ';
     if (low.endsWith('.cbr')) return 'CBR';
+    if (low.endsWith('.zip')) return 'ZIP';
+    if (low.endsWith('.7z')) return '7Z';
     if (low.endsWith('.pdf')) return 'PDF';
     return 'COMIC';
   }
 
   function cleanIssueName(name) {
-    return name.replace(/\.(pdf|cbz|cbr|zip|rar)$/i, '').trim();
+    return name.replace(/(\.(pdf|cbz|cbr|cbt|zip|rar|7z))+$/i, '').trim();
   }
 
   function escapeHTML(str) {
@@ -170,25 +224,21 @@
   }
 
   function createCoverElement(series, size = 480) {
-    const isArchive = /\.(cbz|cbr|zip|rar)$/i.test(
-      (series.issues.find(i => i.id === series.coverId)?.name || '')
-    );
-    if (isArchive) {
-      const wrap = document.createElement('div');
-      wrap.style.width = '100%';
-      wrap.style.height = '100%';
-      wrap.innerHTML = buildFallbackCoverHTML(series);
-      return wrap;
-    }
-
     const img = document.createElement('img');
     img.className = 'cover-img';
-    img.src = thumbUrl(series.coverId, size);
+    img.src = coverUrl(series);
     img.alt = `${series.title} comic cover`;
     img.loading = 'lazy';
     img.decoding = 'async';
     img.referrerPolicy = 'no-referrer';
     img.onerror = () => {
+      // No local cover (new series): try the Drive thumbnail once,
+      // then fall back to the styled text cover.
+      if (!img.dataset.triedThumb && series.coverId) {
+        img.dataset.triedThumb = '1';
+        img.src = thumbUrl(series.coverId, size);
+        return;
+      }
       const parent = img.parentElement;
       if (parent) {
         const fb = document.createElement('div');
@@ -216,7 +266,46 @@
   // =========================================================================
   // INITIALIZE CATALOG
   // =========================================================================
+  function initHeroSound() {
+    const v = document.getElementById('hero-video');
+    const btn = document.getElementById('hero-sound-btn');
+    const hero = document.getElementById('hero-section');
+    if (!v || !btn) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || navigator.connection?.saveData) { btn.hidden = true; return; }
+    let userOn = false, heroVisible = true;
+    const apply = () => {
+      const readerOpen = !document.getElementById('reader-overlay')?.classList.contains('hidden');
+      v.muted = !(userOn && heroVisible && !readerOpen);
+      btn.textContent = userOn ? '🔊 Sound: On' : '🔇 Sound: Off';
+      if (heroVisible && !readerOpen) v.play().catch(() => {}); else v.pause();
+    };
+    const unmute = () => { userOn = true; v.volume = 1; apply(); };
+    v.muted = false;
+    v.play().then(() => { userOn = true; apply(); }).catch(() => {
+      v.muted = true; v.play().catch(() => {});
+      document.addEventListener('pointerdown', (e) => { if (heroVisible && e.target !== btn) unmute(); }, { once: true });
+    });
+    btn.addEventListener('click', () => { userOn = !userOn; apply(); });
+    if (hero && 'IntersectionObserver' in window) {
+      new IntersectionObserver((es) => { heroVisible = es[0].isIntersecting; apply(); }, { threshold: 0.15 }).observe(hero);
+    }
+    const reader = document.getElementById('reader-overlay');
+    if (reader && 'MutationObserver' in window) {
+      new MutationObserver(apply).observe(reader, { attributes: true, attributeFilter: ['class'] });
+    }
+  }
+
   async function init() {
+    initHeroSound();
+    // Hero background video: poster only for reduced-motion / data-saver.
+    const heroVideo = document.getElementById('hero-video');
+    if (heroVideo && (window.matchMedia('(prefers-reduced-motion: reduce)').matches || navigator.connection?.saveData)) {
+      heroVideo.removeAttribute('autoplay');
+      heroVideo.pause();
+      heroVideo.removeAttribute('src');
+      heroVideo.querySelector('source')?.remove();
+      heroVideo.load();
+    }
     try {
       const res = await fetch('catalog.json');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -317,7 +406,7 @@
     el.heroKicker.textContent = `${current.badge} · ${current.collectionName.toUpperCase()}`;
     el.heroTitle.textContent = current.title.toUpperCase();
     el.heroDesc.textContent = `${current.count} ${current.count === 1 ? 'issue' : 'issues'} ready to read directly in your browser. Jump right into issue #1 or explore every chapter in the archive.`;
-    el.heroBackdrop.style.backgroundImage = `url("${thumbUrl(current.coverId, 600)}")`;
+    el.heroBackdrop.style.backgroundImage = `url("${coverUrl(current)}")`;
 
     // Render 3 fanned covers
     el.coverFan.innerHTML = '';
@@ -685,6 +774,415 @@
     loadCurrentReaderIssue(true);
   }
 
+  // =========================================================================
+  // ARCHIVE READER (CBR/CBZ/ZIP/7z): Drive preview can't open these, so the
+  // file is fetched and extracted in-browser, pages shown as images.
+  // =========================================================================
+  const IMAGE_EXT = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
+  let archiveLibPromise = null;
+
+  function loadArchiveLib() {
+    if (!archiveLibPromise) {
+      archiveLibPromise = import('./vendor/libarchive/libarchive.js').then((mod) => {
+        mod.Archive.init({
+          workerUrl: new URL('vendor/libarchive/worker-bundle.js', window.location.href).href,
+        });
+        return mod.Archive;
+      });
+    }
+    return archiveLibPromise;
+  }
+
+  function setLoader(text, fraction) {
+    if (el.readerLoaderText) el.readerLoaderText.textContent = text;
+    if (typeof fraction === 'number' && el.readerLoaderProgress) {
+      el.readerLoaderProgress.classList.remove('hidden');
+      el.readerLoaderProgressFill.style.width = `${Math.max(0, Math.min(100, fraction * 100))}%`;
+    } else if (el.readerLoaderProgress) {
+      el.readerLoaderProgress.classList.add('hidden');
+    }
+  }
+
+  function cleanupArchivePages() {
+    state.archivePages.forEach((p) => { if (p.url) URL.revokeObjectURL(p.url); });
+    state.archivePages = [];
+    state.archivePageIndex = 0;
+    if (el.archivePageImg) el.archivePageImg.removeAttribute('src');
+  }
+
+  function stopArchiveLoad() {
+    state.archiveLoadToken++;
+    if (state.archiveAbort) {
+      try { state.archiveAbort.abort(); } catch { /* ignore */ }
+      state.archiveAbort = null;
+    }
+  }
+
+  function naturalCompare(a, b) {
+    return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  }
+
+  // Flatten extractFiles() nested object into [{ path, file }]
+  function flattenExtracted(obj, prefix = '', out = []) {
+    for (const [key, val] of Object.entries(obj || {})) {
+      if (val instanceof Blob) out.push({ path: prefix + key, file: val });
+      else if (val && typeof val === 'object') flattenExtracted(val, `${prefix}${key}/`, out);
+    }
+    return out;
+  }
+
+  // =========================================================================
+  // INDEXEDDB BLOB CACHE (avoids re-downloading from Google Drive & hitting quota)
+  // =========================================================================
+  const CACHE_DB = 'comic_vault_blob_cache_v1';
+  const CACHE_STORE = 'issues';
+  const CACHE_MAX_ITEMS = 6;
+
+  function openBlobCacheDB() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') return reject(new Error('No IndexedDB'));
+      const req = indexedDB.open(CACHE_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(CACHE_STORE)) {
+          db.createObjectStore(CACHE_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function getCachedBlob(id) {
+    try {
+      const db = await openBlobCacheDB();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(CACHE_STORE, 'readonly');
+        const req = tx.objectStore(CACHE_STORE).get(id);
+        req.onsuccess = () => resolve(req.result ? req.result.blob : null);
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function putCachedBlob(id, blob) {
+    try {
+      // Skip caching giant files (>85 MB) to keep mobile Safari storage happy
+      if (!blob || blob.size > 85 * 1048576) return;
+      const db = await openBlobCacheDB();
+      await new Promise((resolve) => {
+        const tx = db.transaction(CACHE_STORE, 'readwrite');
+        const store = tx.objectStore(CACHE_STORE);
+        store.put({ id, blob, ts: Date.now() });
+        const allReq = store.getAll();
+        allReq.onsuccess = () => {
+          const items = (allReq.result || []).sort((a, b) => b.ts - a.ts);
+          for (let i = CACHE_MAX_ITEMS; i < items.length; i++) {
+            store.delete(items[i].id);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch { /* ignore storage quota errors */ }
+  }
+
+  // =========================================================================
+  // PURE-JS ZIP/CBZ EXTRACTOR (low memory, instant on iPhone/Android/Desktop)
+  // =========================================================================
+  async function extractZipFast(blob, token) {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const view = new DataView(buf);
+
+    // Find End of Central Directory (EOCD) signature 0x06054b50
+    let eocd = -1;
+    const minOff = Math.max(0, bytes.length - 65557);
+    for (let i = bytes.length - 22; i >= minOff; i--) {
+      if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return null;
+
+    const cdOffset = view.getUint32(eocd + 16, true);
+    const totalEntries = view.getUint16(eocd + 10, true);
+    if (cdOffset === 0xffffffff || totalEntries === 0xffff) return null; // ZIP64 -> fallback to libarchive
+
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    const entries = [];
+    let pos = cdOffset;
+    for (let i = 0; i < totalEntries && pos + 46 <= bytes.length; i++) {
+      if (view.getUint32(pos, true) !== 0x02014b50) break;
+      const method = view.getUint16(pos + 10, true);
+      const compSize = view.getUint32(pos + 20, true);
+      const nameLen = view.getUint16(pos + 28, true);
+      const extraLen = view.getUint16(pos + 30, true);
+      const commentLen = view.getUint16(pos + 32, true);
+      const localOff = view.getUint32(pos + 42, true);
+      const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+      pos += 46 + nameLen + extraLen + commentLen;
+
+      if (name.endsWith('/') || /(^|\/)__MACOSX\//.test(name) || /(^|\/)\.[^/]/.test(name)) continue;
+      if (method !== 0 && method !== 8) return null; // unsupported compression -> fallback to libarchive
+      entries.push({ path: name.replace(/^(\.\/)+/, ''), method, compSize, localOff });
+    }
+
+    const imageEntries = entries
+      .filter((e) => IMAGE_EXT.test(e.path))
+      .sort((a, b) => naturalCompare(a.path, b.path));
+    if (!imageEntries.length) return null;
+
+    const pages = [];
+    for (let i = 0; i < imageEntries.length; i++) {
+      if (token !== state.archiveLoadToken) return [];
+      const e = imageEntries[i];
+      if (e.localOff + 30 > bytes.length || view.getUint32(e.localOff, true) !== 0x04034b50) return null;
+      const lNameLen = view.getUint16(e.localOff + 26, true);
+      const lExtraLen = view.getUint16(e.localOff + 28, true);
+      const dataStart = e.localOff + 30 + lNameLen + lExtraLen;
+      const slice = bytes.subarray(dataStart, dataStart + e.compSize);
+
+      let outBlob;
+      if (e.method === 0) {
+        outBlob = new Blob([slice]);
+      } else if (typeof DecompressionStream !== 'undefined') {
+        const ds = new DecompressionStream('deflate-raw');
+        const stream = new Blob([slice]).stream().pipeThrough(ds);
+        outBlob = await new Response(stream).blob();
+      } else {
+        return null; // browser without DecompressionStream -> fallback to libarchive
+      }
+      pages.push({ path: e.path, file: outBlob });
+      if (i % 4 === 0) setLoader(`EXTRACTING PAGES... ${i + 1} / ${imageEntries.length}`, (i + 1) / imageEntries.length);
+    }
+    return pages;
+  }
+
+  async function detectFileKind(blob) {
+    const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+    if (head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04) return 'zip';
+    if (head.length >= 4 && head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21) return 'rar';
+    if (head.length >= 4 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46) return 'pdf';
+    if (head.length >= 2 && head[0] === 0x37 && head[1] === 0x7a) return '7z';
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(head).trim().toLowerCase();
+    if (text.startsWith('<!doctype') || text.startsWith('<html') || text.includes('<head>')) return 'html';
+    return 'unknown';
+  }
+
+  async function extractArchivePages(file, token, depth = 0) {
+    const kind = await detectFileKind(file);
+    if (kind === 'html') {
+      throw new Error('Google Drive download limit reached for this issue today. Tap "Download issue" then "Read downloaded file here" to read it right now.');
+    }
+    if (kind === 'pdf') {
+      return [{ path: file.name || 'issue.pdf', file, isPdf: true }];
+    }
+
+    // Fast pure-JS ZIP/CBZ path (works reliably on iPhone/Android/Desktop without WASM OOM)
+    if (kind === 'zip') {
+      try {
+        const fastPages = await extractZipFast(file, token);
+        if (fastPages && fastPages.length) return fastPages;
+      } catch (e) {
+        console.warn('Fast ZIP extraction fallback to libarchive:', e);
+      }
+    }
+
+    // Fallback to libarchive.js WASM (handles RAR4, RAR5, 7z, and complex ZIPs)
+    const Archive = await loadArchiveLib();
+    if (token !== state.archiveLoadToken) return [];
+    const archive = await Archive.open(file);
+    let extractedCount = 0;
+    const obj = await archive.extractFiles(() => {
+      extractedCount++;
+      if (token === state.archiveLoadToken) {
+        setLoader(`EXTRACTING PAGES... ${extractedCount}`);
+      }
+    });
+    const entries = flattenExtracted(obj)
+      .map((e) => ({ ...e, path: e.path.replace(/^(\.\/)+/, '') }))
+      .filter((e) => !/(^|\/)__MACOSX\//.test(e.path) && !/(^|\/)\.[^/]/.test(e.path));
+
+    const images = entries
+      .filter((e) => IMAGE_EXT.test(e.path))
+      .sort((a, b) => naturalCompare(a.path, b.path));
+    if (images.length) return images;
+
+    // Some issues are an archive inside an archive (.cbr.zip, .cbr.7z)
+    if (depth < 2) {
+      const inner = entries.find((e) => isArchiveIssue(e.path));
+      if (inner) return extractArchivePages(inner.file, token, depth + 1);
+      const pdf = entries.find((e) => /\.pdf$/i.test(e.path));
+      if (pdf) return [{ path: pdf.path, file: pdf.file, isPdf: true }];
+    }
+    return [];
+  }
+
+  async function renderExtractedBlob(blob, fileName, token) {
+    setLoader('EXTRACTING PAGES...');
+    const file = blob instanceof File ? blob : new File([blob], fileName || 'issue.cbr');
+    const pages = await extractArchivePages(file, token);
+    if (token !== state.archiveLoadToken) return;
+    if (!pages.length) throw new Error('No readable pages found in this archive.');
+
+    // A PDF (or PDF wrapped in a zip): hand it to the normal iframe reader.
+    if (pages.length === 1 && pages[0].isPdf) {
+      state.archiveActive = false;
+      el.archiveReader.classList.add('hidden');
+      el.readerIframe.classList.remove('hidden');
+      el.readerIframe.src = URL.createObjectURL(pages[0].file);
+      el.readerLoader.classList.add('fade-out');
+      return;
+    }
+
+    state.archivePages = pages.map((p) => ({ name: p.path, file: p.file, url: null }));
+    showArchivePage(0);
+    el.readerLoader.classList.add('fade-out');
+  }
+
+  async function downloadArchiveSingleStream(fileId, signal, token) {
+    // Single HTTP GET (no Range chunk loop!) — cuts Drive quota hits by 10x–30x
+    // while still showing live MB progress via ReadableStream.
+    const r = await fetch(archiveDownloadUrl(fileId), {
+      signal,
+      referrerPolicy: 'no-referrer',
+    });
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) {
+      throw new Error('Google Drive download limit reached for this issue today. Tap "Download issue" then "Read downloaded file here" to read it right now.');
+    }
+    if (!r.ok) throw new Error(`Download failed (HTTP ${r.status})`);
+
+    const total = Number(r.headers.get('content-length') || 0);
+    if (!r.body || typeof r.body.getReader !== 'function') {
+      const whole = await r.blob();
+      return whole;
+    }
+
+    const reader = r.body.getReader();
+    const chunks = [];
+    let received = 0;
+    let lastUpdate = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (token !== state.archiveLoadToken) {
+        try { reader.cancel(); } catch { /* ignore */ }
+        return null;
+      }
+      chunks.push(value);
+      received += value.byteLength;
+      const now = performance.now();
+      if (now - lastUpdate > 120) {
+        lastUpdate = now;
+        const mb = (received / 1048576).toFixed(1);
+        if (total > 0) {
+          setLoader(`DOWNLOADING ISSUE... ${mb} / ${(total / 1048576).toFixed(1)} MB`, received / total);
+        } else {
+          setLoader(`DOWNLOADING ISSUE... ${mb} MB`);
+        }
+      }
+    }
+    return new Blob(chunks);
+  }
+
+  async function loadArchiveIssue(issue, token) {
+    state.archiveActive = true;
+    el.readerIframe.classList.add('hidden');
+    el.readerIframe.src = 'about:blank';
+    el.archiveReader.classList.remove('hidden');
+    el.archiveError.classList.add('hidden');
+    cleanupArchivePages();
+    setLoader('CHECKING CACHE...', 0);
+
+    try {
+      let blob = await getCachedBlob(issue.id);
+      if (token !== state.archiveLoadToken) return;
+
+      if (!blob) {
+        setLoader('DOWNLOADING ISSUE...', 0);
+        const controller = new AbortController();
+        state.archiveAbort = controller;
+        blob = await downloadArchiveSingleStream(issue.id, controller.signal, token);
+        if (!blob || token !== state.archiveLoadToken) return;
+
+        // Only cache valid comic archives (never cache HTML error pages)
+        const kind = await detectFileKind(blob);
+        if (kind === 'zip' || kind === 'rar' || kind === '7z' || kind === 'pdf') {
+          putCachedBlob(issue.id, blob);
+        }
+      }
+
+      await renderExtractedBlob(blob, issue.name, token);
+    } catch (err) {
+      if (token !== state.archiveLoadToken || (err && err.name === 'AbortError')) return;
+      console.error('Archive reader failed:', err);
+      el.readerLoader.classList.add('fade-out');
+      el.archiveErrorText.textContent =
+        (err && err.message)
+          ? err.message
+          : 'Could not open this archive on the site. Download the issue and open it here.';
+      el.archiveErrorDownload.href = downloadUrl(issue.id);
+      el.archiveError.classList.remove('hidden');
+    } finally {
+      if (token === state.archiveLoadToken) state.archiveAbort = null;
+    }
+  }
+
+  function archivePageUrl(index) {
+    const page = state.archivePages[index];
+    if (!page || !page.file) return null;
+    if (!page.url) {
+      const type = /\.png$/i.test(page.name) ? 'image/png'
+        : /\.webp$/i.test(page.name) ? 'image/webp'
+        : /\.gif$/i.test(page.name) ? 'image/gif'
+        : /\.avif$/i.test(page.name) ? 'image/avif'
+        : 'image/jpeg';
+      page.url = URL.createObjectURL(new Blob([page.file], { type }));
+    }
+    return page.url;
+  }
+
+  function showArchivePage(index) {
+    if (!state.archivePages.length) return;
+    state.archivePageIndex = Math.max(0, Math.min(index, state.archivePages.length - 1));
+    const i = state.archivePageIndex;
+    clearTranslateLayer();
+    const pageObj = state.archivePages[i];
+    if (pageObj && !pageObj.file && pageObj.pdfPage) {
+      renderPdfPage(pageObj).then(() => {
+        if (state.archivePageIndex === i) {
+          el.archivePageImg.src = archivePageUrl(i);
+          if (state.translateLang) translateCurrentPage();
+        }
+      }).catch((e) => console.error('PDF page render failed:', e));
+    } else {
+      el.archivePageImg.src = archivePageUrl(i);
+      if (state.translateLang) {
+        if (el.archivePageImg.complete && el.archivePageImg.naturalWidth) translateCurrentPage();
+        else el.archivePageImg.onload = () => translateCurrentPage();
+      }
+    }
+    el.archivePageImg.alt = `Page ${i + 1} of ${state.archivePages.length}`;
+    el.archivePageCounter.textContent = `Page ${i + 1} / ${state.archivePages.length}`;
+    el.archivePrevPage.disabled = i <= 0;
+    el.archiveNextPage.disabled = i >= state.archivePages.length - 1;
+    el.archivePageWrap.scrollTop = 0;
+    // Preload next page so flipping feels instant
+    if (i + 1 < state.archivePages.length && state.archivePages[i + 1].file) {
+      const pre = new Image();
+      pre.src = archivePageUrl(i + 1);
+    }
+    // Free decoded pages far from the current one (keeps iPhone memory sane)
+    state.archivePages.forEach((p, j) => {
+      if (p.url && Math.abs(j - i) > 2) {
+        URL.revokeObjectURL(p.url);
+        p.url = null;
+      }
+    });
+  }
+
   function loadCurrentReaderIssue(withWipe = true) {
     const series = state.readerSeries;
     const idx = state.readerIssueIndex;
@@ -700,9 +1198,21 @@
     el.readerNextBtn.disabled = idx >= series.issues.length - 1;
     el.readerDownloadBtn.href = downloadUrl(issue.id);
 
-    // Show flipping-page loader until iframe fires load
+    // Show flipping-page loader until the issue is ready
     el.readerLoader.classList.remove('fade-out');
-    el.readerIframe.src = previewUrl(issue.id);
+    stopArchiveLoad();
+    const token = state.archiveLoadToken;
+    if (isArchiveIssue(issue.name)) {
+      loadArchiveIssue(issue, token);
+    } else {
+      state.archiveActive = false;
+      cleanupArchivePages();
+      el.archiveReader.classList.add('hidden');
+      el.readerIframe.classList.remove('hidden');
+      setLoader('LOADING PAGES...');
+      el.readerIframe.src = previewUrl(issue.id);
+      if (state.translateLang) ensurePageImageMode().then((ok) => { if (ok) translateCurrentPage(); });
+    }
 
     recordReading(series, idx);
     renderReaderSidebar();
@@ -739,6 +1249,11 @@
 
   function closeReader() {
     state.readerSeries = null;
+    stopArchiveLoad();
+    state.archiveActive = false;
+    cleanupArchivePages();
+    el.archiveReader.classList.add('hidden');
+    el.readerIframe.classList.remove('hidden');
     el.readerOverlay.classList.add('hidden');
     el.readerIframe.src = 'about:blank';
     if (document.fullscreenElement) {
@@ -755,6 +1270,319 @@
     } else {
       document.exitFullscreen?.().catch(() => {});
     }
+  }
+
+  // =========================================================================
+  // PAGE TRANSLATION: OCR (Tesseract.js, Portuguese) + free translate API,
+  // drawn as white speech-bubble overlays on the page image. PDF issues are
+  // rendered to page images with PDF.js first (Drive preview is cross-origin
+  // and cannot be OCR'd). Results cached per issue+page+language on device.
+  // =========================================================================
+  let tesseractPromise = null;
+  let pdfJsPromise = null;
+  let translateToken = 0;
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src; s.onload = resolve; s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+
+  function loadTesseract() {
+    if (!tesseractPromise) {
+      tesseractPromise = loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js')
+        .then(() => window.Tesseract);
+    }
+    return tesseractPromise;
+  }
+
+  function loadPdfJs() {
+    if (!pdfJsPromise) {
+      pdfJsPromise = loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js')
+        .then(() => {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+          return window.pdfjsLib;
+        });
+    }
+    return pdfJsPromise;
+  }
+
+  function setTranslateStatus(text) {
+    if (!el.translateStatus) return;
+    if (!text) { el.translateStatus.classList.add('hidden'); return; }
+    el.translateStatus.textContent = text;
+    el.translateStatus.classList.remove('hidden');
+  }
+
+  function clearTranslateLayer() {
+    if (el.translateLayer) el.translateLayer.innerHTML = '';
+  }
+
+  async function translateText(text, target) {
+    const bad = (t) => !t || /YOU USED ALL AVAILABLE|MYMEMORY|TRANSLATED\.NET\/DOC/i.test(t);
+    for (const client of ['gtx', 'dict-chrome-ex']) {
+      try {
+        const url = 'https://translate.googleapis.com/translate_a/single?client=' + client
+          + '&sl=pt&tl=' + encodeURIComponent(target) + '&dt=t&q=' + encodeURIComponent(text);
+        const r = await fetch(url);
+        if (r.ok) {
+          const j = await r.json();
+          const out = (j[0] || []).map((seg) => seg[0]).join('');
+          if (!bad(out)) return out;
+        }
+      } catch { /* try next */ }
+    }
+    try {
+      const r2 = await fetch('https://api.mymemory.translated.net/get?q='
+        + encodeURIComponent(text) + '&langpair=pt|' + encodeURIComponent(target));
+      const j2 = await r2.json();
+      const out2 = j2.responseData && j2.responseData.translatedText;
+      if (!bad(out2)) return out2;
+    } catch { /* fall through */ }
+    throw new Error('translate quota');
+  }
+
+
+  function currentIssue() {
+    return state.readerSeries ? state.readerSeries.issues[state.readerIssueIndex] : null;
+  }
+
+  // Make sure pages are images we can OCR. Archive issues already are;
+  // PDF issues get downloaded via the proxy and rendered with PDF.js.
+  async function ensurePageImageMode() {
+    if (state.archiveActive && state.archivePages.length) return true;
+    const issue = currentIssue();
+    if (!issue || isArchiveIssue(issue.name)) return false;
+    const token = ++state.archiveLoadToken;
+    state.archiveActive = true;
+    el.readerIframe.classList.add('hidden');
+    el.readerIframe.src = 'about:blank';
+    el.archiveReader.classList.remove('hidden');
+    el.archiveError.classList.add('hidden');
+    el.readerLoader.classList.remove('fade-out');
+    setLoader('DOWNLOADING ISSUE FOR TRANSLATION...', 0);
+    try {
+      const [pdfjs, res] = await Promise.all([
+        loadPdfJs(),
+        fetch(archiveDownloadUrl(issue.id), { referrerPolicy: 'no-referrer' }),
+      ]);
+      if (!res.ok) throw new Error('Download failed (' + res.status + ')');
+      const total = Number(res.headers.get('content-length')) || 0;
+      const reader = res.body.getReader();
+      const chunks = []; let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value); received += value.length;
+        if (token !== state.archiveLoadToken) return false;
+        const mb = (received / 1048576).toFixed(1);
+        setLoader(total
+          ? `DOWNLOADING ISSUE... ${mb} / ${(total / 1048576).toFixed(1)} MB`
+          : `DOWNLOADING ISSUE... ${mb} MB`, total ? received / total : undefined);
+      }
+      const data = new Uint8Array(received);
+      let off = 0;
+      chunks.forEach((c) => { data.set(c, off); off += c.length; });
+      setLoader('RENDERING PAGES...');
+      state.pdfDoc = await pdfjs.getDocument({ data }).promise;
+      if (token !== state.archiveLoadToken) return false;
+      cleanupArchivePages();
+      state.archivePages = Array.from({ length: state.pdfDoc.numPages }, (_, i) => ({
+        name: `page-${i + 1}.jpg`, file: null, url: null, pdfPage: i + 1,
+      }));
+      el.readerLoader.classList.add('fade-out');
+      showArchivePage(0);
+      return true;
+    } catch (err) {
+      console.error('PDF page mode failed:', err);
+      el.readerLoader.classList.add('fade-out');
+      setTranslateStatus('⚠ Could not load pages for translation');
+      setTimeout(() => setTranslateStatus(''), 4000);
+      return false;
+    }
+  }
+
+  async function renderPdfPage(page) {
+    const pdfPage = await state.pdfDoc.getPage(page.pdfPage);
+    const viewport = pdfPage.getViewport({ scale: 1.6 });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width; canvas.height = viewport.height;
+    await pdfPage.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+    page.file = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.88));
+    return page.file;
+  }
+
+  function renderTranslateBubbles(blocks) {
+    clearTranslateLayer();
+    const img = el.archivePageImg;
+    if (!img.naturalWidth) return;
+    const scaleX = img.clientWidth / img.naturalWidth;
+    const scaleY = img.clientHeight / img.naturalHeight;
+    const placed = [];
+    [...blocks].sort((a, b) => a.y0 - b.y0).forEach((b) => {
+      const div = document.createElement('div');
+      div.className = 'translate-bubble';
+      const padX = 6, padY = 4;
+      let w = (b.x1 - b.x0) * scaleX * 1.18 + padX * 2;
+      w = Math.min(w, img.clientWidth * 0.92);
+      let left = img.offsetLeft + b.x0 * scaleX - padX - ((b.x1 - b.x0) * scaleX * 0.09);
+      left = Math.max(img.offsetLeft + 2, Math.min(left, img.offsetLeft + img.clientWidth - w - 2));
+      let top = img.offsetTop + b.y0 * scaleY - padY;
+      div.style.left = left + 'px';
+      div.style.width = w + 'px';
+      div.style.minHeight = ((b.y1 - b.y0) * scaleY * 1.35 + padY * 2) + 'px';
+      const lines = Math.max(1, b.lines || 1);
+      let fs = Math.max(9, Math.min(15, ((b.y1 - b.y0) * scaleY) / lines * 0.62));
+      div.style.fontSize = fs + 'px';
+      div.textContent = b.translated;
+      div.style.top = top + 'px';
+      el.translateLayer.appendChild(div);
+      placed.push({ left, top, w, h: div.offsetHeight });
+    });
+  }
+
+  async function translateCurrentPage() {
+    const lang = state.translateLang;
+    clearTranslateLayer();
+    if (!lang || !state.archiveActive || !state.archivePages.length) return;
+    const issue = currentIssue();
+    const pageIndex = state.archivePageIndex;
+    const page = state.archivePages[pageIndex];
+    if (!issue || !page) return;
+    const cacheKey = `cv-tr11:${issue.id}:${pageIndex}:${lang}`;
+    const token = ++translateToken;
+    try {
+      const cached = loadJSON(cacheKey, null);
+      if (cached) { renderTranslateBubbles(cached); return; }
+      if (!page.file && page.pdfPage) await renderPdfPage(page);
+      if (token !== translateToken) return;
+      el.readerLoader.classList.add('fade-out');
+      setTranslateStatus('🌐 Reading page text...');
+      // OCR.space Engine 2: far cleaner on comic lettering than in-browser OCR
+      const bmp = await createImageBitmap(page.file);
+      const imgW = bmp.width, imgH = bmp.height;
+      const ocrScale = Math.min(1, 1400 / bmp.width);
+      const oc = document.createElement('canvas');
+      oc.width = Math.round(bmp.width * ocrScale);
+      oc.height = Math.round(bmp.height * ocrScale);
+      oc.getContext('2d').drawImage(bmp, 0, 0, oc.width, oc.height);
+      const dataUrl = oc.toDataURL('image/jpeg', 0.85);
+      const form = new FormData();
+      form.append('base64Image', dataUrl);
+      form.append('apikey', 'K8756498631597588957');
+      form.append('language', 'por');
+      form.append('isOverlayRequired', 'true');
+      form.append('OCREngine', '2');
+      form.append('scale', 'true');
+      const ocrRes = await fetch('https://api.ocr.space/parse/image', { method: 'POST', body: form });
+      const ocrJson = await ocrRes.json();
+      const overlay = ocrJson && ocrJson.ParsedResults && ocrJson.ParsedResults[0]
+        && ocrJson.ParsedResults[0].TextOverlay;
+      if (!overlay || !overlay.Lines) throw new Error('ocr failed');
+      const inv = 1 / ocrScale;
+      const lines = [];
+      overlay.Lines.forEach((line) => {
+        const text = (line.LineText || '').replace(/\s+/g, ' ').trim();
+        if (text.length < 3 || !/[A-Za-zÀ-ÿ]{2}/.test(text)) return;
+        const words = line.Words || [];
+        if (!words.length) return;
+        const x0 = Math.min(...words.map(w => w.Left)) * inv;
+        const y0 = Math.min(...words.map(w => w.Top)) * inv;
+        const x1 = Math.max(...words.map(w => w.Left + w.Width)) * inv;
+        const y1 = Math.max(...words.map(w => w.Top + w.Height)) * inv;
+        if ((y1 - y0) > imgH * 0.024 && text.length < 22) return; // sound effects
+        if (/^(\S{3,7}\s+){1,}\1?\S{0,7}$/.test(text) && text.length < 24 && (y1-y0) > imgH*0.018) return;
+        lines.push({ text, x0, y0, x1, y1 });
+      });
+      lines.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+      // Cluster lines into balloons: neighbours only, capped balloon size
+      const paras = [];
+      lines.forEach((ln) => {
+        const h = Math.max(8, ln.y1 - ln.y0);
+        let best = null;
+        paras.forEach((cur) => {
+          const overlapW = Math.min(ln.x1, cur.x1) - Math.max(ln.x0, cur.x0);
+          const gap = ln.y0 - cur.y1;
+          const newW = Math.max(ln.x1, cur.x1) - Math.min(ln.x0, cur.x0);
+          const newH = Math.max(ln.y1, cur.y1) - Math.min(ln.y0, cur.y0);
+          if (gap > -h && gap < h * 0.9 && overlapW > Math.min(ln.x1 - ln.x0, cur.x1 - cur.x0) * 0.3
+              && newW < imgW * 0.52 && newH < imgH * 0.30) {
+            if (!best || gap < best.gap) best = { cur, gap };
+          }
+        });
+        if (best) {
+          const cur = best.cur;
+          cur.text += ' ' + ln.text; cur.lines++;
+          cur.x0 = Math.min(cur.x0, ln.x0); cur.x1 = Math.max(cur.x1, ln.x1);
+          cur.y0 = Math.min(cur.y0, ln.y0); cur.y1 = Math.max(cur.y1, ln.y1);
+        } else paras.push({ ...ln, lines: 1 });
+      });
+      // Merge bubbles that overlap each other (OCR fragments of one balloon)
+      let merged = true;
+      while (merged) {
+        merged = false;
+        outer: for (let i = 0; i < paras.length; i++) {
+          for (let j = i + 1; j < paras.length; j++) {
+            const a = paras[i], b = paras[j];
+            const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+            const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+            if (ox > 0 && oy > 0) {
+              const inter = ox * oy;
+              const minArea = Math.min((a.x1-a.x0)*(a.y1-a.y0), (b.x1-b.x0)*(b.y1-b.y0));
+              if (inter > minArea * 0.25) {
+                a.text += ' ' + b.text; a.lines += b.lines;
+                a.x0 = Math.min(a.x0, b.x0); a.y0 = Math.min(a.y0, b.y0);
+                a.x1 = Math.max(a.x1, b.x1); a.y1 = Math.max(a.y1, b.y1);
+                paras.splice(j, 1); merged = true; break outer;
+              }
+            }
+          }
+        }
+      }
+      // Drop anything covering too much of the page (cover art text, logos)
+      for (let i = paras.length - 1; i >= 0; i--) {
+        const b = paras[i];
+        if ((b.x1 - b.x0) > imgW * 0.88 || (b.y1 - b.y0) > imgH * 0.42) paras.splice(i, 1);
+      }
+      if (!paras.length) {
+        setTranslateStatus('No text found on this page');
+        setTimeout(() => setTranslateStatus(''), 3000);
+        return;
+      }
+      setTranslateStatus(`🌐 Translating ${paras.length} bubbles...`);
+      const cleaned = paras.map(p => p.text
+        .replace(/HERA VENENO-?\s*SA\*?/gi, lang === 'es' ? 'HIEDRA VENENOSA' : 'POISON IVY')
+        .replace(/\bARLEQUINA\b/gi, 'HARLEY QUINN'));
+      const joined = await translateText(cleaned.join('\n@@@\n'), lang);
+      const parts = joined.split(/\s*@@@\s*/);
+      if (parts.length !== paras.length) {
+        for (let i = 0; i < paras.length; i++) paras[i].translated = await translateText(cleaned[i], lang);
+      } else paras.forEach((p, i) => { p.translated = parts[i].trim(); });
+      if (token !== translateToken) return;
+      const blocks = paras.map(({ text, ...rest }) => rest);
+      try { localStorage.setItem(cacheKey, JSON.stringify(blocks)); } catch { /* cache full */ }
+      if (state.archivePageIndex === pageIndex && state.translateLang === lang) {
+        renderTranslateBubbles(blocks);
+      }
+      setTranslateStatus('');
+    } catch (err) {
+      console.error('Page translation failed:', err);
+      if (token === translateToken) {
+        setTranslateStatus('⚠ Translation failed — try again');
+        setTimeout(() => setTranslateStatus(''), 4000);
+      }
+    }
+  }
+
+  async function onTranslateLangChange(lang) {
+    state.translateLang = lang || null;
+    try { localStorage.setItem('cv-translate-lang', lang || ''); } catch { /* ignore */ }
+    clearTranslateLayer();
+    if (!lang) { setTranslateStatus(''); return; }
+    if (await ensurePageImageMode()) translateCurrentPage();
   }
 
   // =========================================================================
@@ -905,12 +1733,55 @@
     });
     el.readerFullscreenBtn.addEventListener('click', toggleFullscreen);
     el.readerIframe.addEventListener('load', () => {
-      el.readerLoader.classList.add('fade-out');
+      if (!state.archiveActive) el.readerLoader.classList.add('fade-out');
     });
+    if (el.translateSelect) {
+      const savedLang = (() => { try { return localStorage.getItem('cv-translate-lang') || ''; } catch { return ''; } })();
+      if (savedLang) { el.translateSelect.value = savedLang; state.translateLang = savedLang; }
+      el.translateSelect.addEventListener('change', () => onTranslateLangChange(el.translateSelect.value));
+      window.addEventListener('resize', () => { if (state.translateLang) translateCurrentPage(); });
+    }
+    el.archivePrevPage.addEventListener('click', () => showArchivePage(state.archivePageIndex - 1));
+    el.archiveNextPage.addEventListener('click', () => showArchivePage(state.archivePageIndex + 1));
+    el.archiveTapPrev.addEventListener('click', () => showArchivePage(state.archivePageIndex - 1));
+    el.archiveTapNext.addEventListener('click', () => showArchivePage(state.archivePageIndex + 1));
+
+    const retryBtn = document.getElementById('archive-error-retry');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => {
+        if (state.readerSeries) loadCurrentReaderIssue(false);
+      });
+    }
+    const localFileInput = document.getElementById('archive-local-file');
+    if (localFileInput) {
+      localFileInput.addEventListener('change', async () => {
+        const picked = localFileInput.files && localFileInput.files[0];
+        localFileInput.value = '';
+        if (!picked) return;
+        stopArchiveLoad();
+        const token = state.archiveLoadToken;
+        state.archiveActive = true;
+        el.archiveError.classList.add('hidden');
+        el.readerLoader.classList.remove('fade-out');
+        cleanupArchivePages();
+        try {
+          const curIssue = state.readerSeries && state.readerSeries.issues[state.readerIssueIndex];
+          if (curIssue) putCachedBlob(curIssue.id, picked);
+          await renderExtractedBlob(picked, picked.name, token);
+        } catch (err) {
+          if (token !== state.archiveLoadToken) return;
+          el.readerLoader.classList.add('fade-out');
+          el.archiveErrorText.textContent =
+            (err && err.message) ? err.message : 'Could not open the selected file.';
+          el.archiveError.classList.remove('hidden');
+        }
+      });
+    }
 
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => {
-      if (e.key === '/' && document.activeElement !== el.searchInput && !state.readerSeries && !state.drawerSeries) {
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '') || document.activeElement?.isContentEditable;
+      if (e.key === '/' && !typing && document.body.classList.contains('lock-open') === false && !state.readerSeries && !state.drawerSeries) {
         e.preventDefault();
         el.searchInput.focus();
         return;
@@ -924,7 +1795,11 @@
         return;
       }
       if (state.readerSeries) {
-        if (e.key === 'ArrowLeft' && state.readerIssueIndex > 0) {
+        if (state.archiveActive && e.key === 'ArrowLeft') {
+          showArchivePage(state.archivePageIndex - 1);
+        } else if (state.archiveActive && e.key === 'ArrowRight') {
+          showArchivePage(state.archivePageIndex + 1);
+        } else if (e.key === 'ArrowLeft' && state.readerIssueIndex > 0) {
           state.readerIssueIndex--;
           loadCurrentReaderIssue(true);
         } else if (e.key === 'ArrowRight' && state.readerIssueIndex < state.readerSeries.issues.length - 1) {

@@ -64,6 +64,12 @@
     <!-- Hero Spotlight Stage -->
     <section class="hero" id="hero-section" aria-label="Featured Comics">
       <div class="hero-backdrop" id="hero-backdrop" aria-hidden="true"></div>
+      <video class="hero-video" id="hero-video" autoplay muted loop playsinline preload="metadata" poster="bg-poster.jpg" aria-hidden="true">
+        <source src="bg-hero.mp4" type="video/mp4" />
+      </video>
+      <div class="hero-video-overlay" aria-hidden="true"></div>
+      <button class="hero-sound" id="hero-sound-btn" type="button">🔇 Sound: Off</button>
+      <div class="hero-creator">Creator <a href="https://x.com/forhanix" target="_blank" rel="noreferrer">@forhanix</a></div>
       <div class="hero-inner">
         <div class="hero-copy">
           <div class="hero-kicker" id="hero-kicker">FEATURED COLLECTION</div>
@@ -276,7 +282,35 @@
           <div class="spinner-page"></div>
           <div class="spinner-page"></div>
         </div>
-        <p class="loader-text">LOADING PAGES...</p>
+        <p class="loader-text" id="reader-loader-text">LOADING PAGES...</p>
+        <div class="loader-progress hidden" id="reader-loader-progress" aria-hidden="true">
+          <div class="loader-progress-fill" id="reader-loader-progress-fill"></div>
+        </div>
+      </div>
+
+      <!-- Archive (CBR/CBZ/ZIP/7z) page reader: pages extracted in-browser -->
+      <div class="archive-reader hidden" id="archive-reader">
+        <div class="archive-page-wrap" id="archive-page-wrap">
+          <img class="archive-page-img" id="archive-page-img" alt="Comic page" />
+          
+          
+          <button type="button" class="archive-tap archive-tap-prev" id="archive-tap-prev" aria-label="Previous page"></button>
+          <button type="button" class="archive-tap archive-tap-next" id="archive-tap-next" aria-label="Next page"></button>
+          <div class="archive-error hidden" id="archive-error">
+            <p id="archive-error-text">Could not open this archive.</p>
+            <div style="display:flex;flex-wrap:wrap;gap:0.65rem;justify-content:center;margin-top:0.5rem;">
+              <button type="button" class="btn-secondary" id="archive-error-retry">Retry</button>
+              <a class="btn-primary" id="archive-error-download" href="#" target="_blank" rel="noopener">Download issue</a>
+              <label class="btn-secondary" for="archive-local-file" style="cursor:pointer;">Read downloaded file here</label>
+              <input type="file" id="archive-local-file" accept=".cbr,.cbz,.cbt,.zip,.rar,.7z,.pdf" class="hidden" />
+            </div>
+          </div>
+        </div>
+        <div class="archive-bar">
+          <button type="button" class="reader-btn" id="archive-prev-page">‹ Prev page</button>
+          <span class="reader-counter" id="archive-page-counter">Page 1 / 1</span>
+          <button type="button" class="reader-btn" id="archive-next-page">Next page ›</button>
+        </div>
       </div>
 
       <iframe
@@ -302,6 +336,7 @@
     <div class="footer-inner">
       <div class="footer-brand">COMIC VAULT</div>
       <p class="footer-note">Built for direct in-browser reading. Progress &amp; favorites stay saved on your device.</p>
+      <p class="footer-note">Creator: <a href="https://x.com/forhanix" target="_blank" rel="noreferrer">@forhanix</a></p>
     </div>
   </footer>
 
